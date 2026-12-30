@@ -87,6 +87,7 @@ def _atomic_write_config(config, destination):
 
 SUPPORTED_IMAGE_FORMATS = {'.jpg', '.jpeg', '.png', '.gif', '.bmp', '.heic'}
 SUPPORTED_VIDEO_FORMATS = {'.mp4', '.mov', '.avi', '.mkv', '.wmv', '.flv', '.m4v'}
+QUICKTIME_CAPTURE_DATE_TAGS = ('com.apple.quicktime.creationdate', 'com.apple.quicktime.creation_date')
 
 LANG = {
     "window_title": "文件与照片批量重命名工具 QphotoRenamer 2.7 —— QwejayHuang",
@@ -520,79 +521,138 @@ class PhotoRenamer:
                 dt = dt.astimezone().replace(tzinfo=None)
         return dt.replace(microsecond=0)
 
-    def _read_quicktime_mvhd_date(self, file_path):
-        """Read the mvhd creation value without imposing the host's timezone on a naive field.
+    @staticmethod
+    def _quicktime_atoms(handle, start, end):
+        """Yield the type and payload bounds of atoms within their parent."""
+        while start + 8 <= end:
+            handle.seek(start)
+            header = handle.read(8)
+            if len(header) != 8:
+                return
+            size = int.from_bytes(header[:4], 'big')
+            kind = header[4:]
+            header_size = 8
+            if size == 1:
+                if start + 16 > end:
+                    return
+                extended_size = handle.read(8)
+                if len(extended_size) != 8:
+                    return
+                size = int.from_bytes(extended_size, 'big')
+                header_size = 16
+            elif size == 0:
+                size = end - start
+            if size < header_size or start + size > end:
+                return
+            yield kind, start + header_size, start + size
+            start += size
 
-        Some camera-generated QuickTime files encode local wall time in mvhd even though the
-        field is specified in UTC. Preserve the stored clock value here to avoid host-dependent
-        8-hour shifts. Prefer an explicit Apple capture-date tag when available.
-        """
+    def _read_quicktime_capture_date(self, handle, start, end):
+        # ISO BMFF meta boxes have version/flags. QuickTime also allows children directly.
+        handle.seek(start)
+        if start + 4 <= end and handle.read(4) == bytes(4):
+            start += 4
+        keys = items = None
+        for kind, child_start, child_end in self._quicktime_atoms(handle, start, end):
+            if kind == b'keys':
+                keys = child_start, child_end
+            elif kind == b'ilst':
+                items = child_start, child_end
+        if keys is None or items is None or keys[1] - keys[0] < 8:
+            return None
+
+        handle.seek(keys[0] + 4)
+        count = int.from_bytes(handle.read(4), 'big')
+        tags = tuple(tag.encode('ascii') for tag in QUICKTIME_CAPTURE_DATE_TAGS)
+        lengths = {len(tag) for tag in tags}
+        indexes = {}
+        # ilst item names are the one-based indexes of entries in keys.
+        for index, (namespace, key_start, key_end) in enumerate(
+            self._quicktime_atoms(handle, keys[0] + 8, keys[1]), start=1
+        ):
+            if index > count:
+                break
+            if namespace == b'mdta' and key_end - key_start in lengths:
+                handle.seek(key_start)
+                tag = handle.read(key_end - key_start)
+                if tag in tags:
+                    indexes.setdefault(tag, index.to_bytes(4, 'big'))
+        if not indexes:
+            return None
+
+        item_tags = {index: tag for tag, index in indexes.items()}
+        dates = {}
+        for kind, item_start, item_end in self._quicktime_atoms(handle, *items):
+            tag = item_tags.get(kind)
+            if tag is None:
+                continue
+            for data_kind, data_start, data_end in self._quicktime_atoms(handle, item_start, item_end):
+                # The data atom contains a type indicator and locale before the timestamp.
+                value_size = data_end - data_start - 8
+                if data_kind != b'data' or not 0 < value_size <= 128:
+                    continue
+                handle.seek(data_start)
+                header = handle.read(8)
+                if len(header) != 8 or int.from_bytes(header[:4], 'big') != 1:  # UTF-8 text
+                    continue
+                value = handle.read(value_size).decode('utf-8', errors='replace')
+                parsed = self._parse_video_datetime(value.strip('\x00'), preserve_wall_time=True)
+                if parsed:
+                    dates.setdefault(tag, parsed)
+                    break
+        return next((dates[tag] for tag in tags if tag in dates), None)
+
+    @staticmethod
+    def _read_quicktime_mvhd_date(handle, start, end):
+        if end - start < 8:
+            return None
+        handle.seek(start)
+        header = handle.read(4)
+        if len(header) != 4:
+            return None
+        version = header[0]
+        width = 4 if version == 0 else 8 if version == 1 else 0
+        if not width or start + 4 + width > end:
+            return None
+        raw = handle.read(width)
+        if len(raw) != width:
+            return None
+        seconds = int.from_bytes(raw, 'big')
+        if not seconds:
+            return None
+        # Some cameras store local time in mvhd. Preserve the existing raw-clock fallback.
         epoch = datetime.datetime(1904, 1, 1)
         try:
-            with open(file_path, 'rb') as f:
-                f.seek(0, os.SEEK_END)
-                file_size = f.tell()
-                limit = file_size
+            value = epoch + datetime.timedelta(seconds=seconds)
+        except OverflowError:
+            return None
+        return value if 1970 <= value.year <= 2100 else None
 
-                def read_atom_header(pos, parent_end):
-                    if pos + 8 > parent_end:
-                        return None
-                    f.seek(pos)
-                    header = f.read(8)
-                    if len(header) != 8:
-                        return None
-                    size = int.from_bytes(header[:4], 'big')
-                    atom_type = header[4:8]
-                    header_len = 8
-                    if size == 1:
-                        ext = f.read(8)
-                        if len(ext) != 8:
-                            return None
-                        size = int.from_bytes(ext, 'big')
-                        header_len = 16
-                    elif size == 0:
-                        size = parent_end - pos
-                    if size < header_len or pos + size > parent_end:
-                        return None
-                    return size, atom_type, header_len
-
-                pos = 0
-                while pos + 8 <= limit:
-                    atom = read_atom_header(pos, limit)
-                    if not atom:
-                        break
-                    size, atom_type, header_len = atom
-                    if atom_type == b'moov':
-                        child_pos = pos + header_len
-                        end = pos + size
-                        while child_pos + 8 <= end:
-                            child = read_atom_header(child_pos, end)
-                            if not child:
-                                break
-                            child_size, child_type, child_header_len = child
-                            if child_type == b'mvhd':
-                                payload = child_pos + child_header_len
-                                f.seek(payload)
-                                full_header = f.read(4)
-                                if len(full_header) != 4:
-                                    return None
-                                version = full_header[0]
-                                width = 4 if version == 0 else 8 if version == 1 else 0
-                                if not width:
-                                    return None
-                                raw = f.read(width)
-                                if len(raw) != width:
-                                    return None
-                                seconds = int.from_bytes(raw, 'big')
-                                if seconds <= 0:
-                                    return None
-                                dt = epoch + datetime.timedelta(seconds=seconds)
-                                return dt.replace(microsecond=0) if 1970 <= dt.year <= 2100 else None
-                            child_pos += child_size
-                        return None
-                    pos += size
-        except (OSError, OverflowError, ValueError):
-            logging.debug("读取mvhd失败: %s", file_path, exc_info=True)
+    def _read_quicktime_date(self, file_path):
+        """Prefer the written capture date to the movie-header clock when both exist."""
+        try:
+            with open(file_path, 'rb') as handle:
+                file_size = handle.seek(0, os.SEEK_END)
+                for kind, start, end in self._quicktime_atoms(handle, 0, file_size):
+                    if kind != b'moov':
+                        continue
+                    movie_date = None
+                    for child, child_start, child_end in self._quicktime_atoms(handle, start, end):
+                        if child == b'mvhd' and movie_date is None:
+                            movie_date = self._read_quicktime_mvhd_date(handle, child_start, child_end)
+                        elif child == b'meta':
+                            capture_date = self._read_quicktime_capture_date(handle, child_start, child_end)
+                            if capture_date:
+                                return capture_date
+                        elif child == b'udta':
+                            for item, item_start, item_end in self._quicktime_atoms(handle, child_start, child_end):
+                                if item == b'meta':
+                                    capture_date = self._read_quicktime_capture_date(handle, item_start, item_end)
+                                    if capture_date:
+                                        return capture_date
+                    return movie_date
+        except OSError:
+            logging.debug("读取QuickTime日期失败: %s", file_path, exc_info=True)
         return None
 
     def get_video_creation_date(self, file_path):
@@ -620,7 +680,7 @@ class PhotoRenamer:
                     for key, value in group.items():
                         normalized[str(key).lower()] = value
                 generic_creation_time = normalized.get('creation_time')
-                for key in ('com.apple.quicktime.creationdate', 'com.apple.quicktime.creation_date', 'date'):
+                for key in (*QUICKTIME_CAPTURE_DATE_TAGS, 'date'):
                     parsed = self._parse_video_datetime(normalized.get(key), preserve_wall_time=True)
                     if parsed:
                         return parsed
@@ -631,8 +691,8 @@ class PhotoRenamer:
         except Exception:
             logging.debug("ffprobe读取失败: %s", file_path, exc_info=True)
 
-        # Use the raw mvhd clock field before FFprobe's generic UTC-normalized creation_time.
-        parsed = self._read_quicktime_mvhd_date(file_path)
+        # Read the native capture tag even when no ffprobe installation is available.
+        parsed = self._read_quicktime_date(file_path)
         if parsed:
             return parsed
         parsed = self._parse_video_datetime(generic_creation_time, preserve_wall_time=False)
